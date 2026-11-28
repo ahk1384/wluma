@@ -454,6 +454,113 @@ impl Data {
     }
 }
 
+#[derive(Serialize)]
+pub struct LearnedPointSummary {
+    pub als: u64,
+    pub luma: u8,
+    pub value: u64,
+    pub max_value: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct LearnedDataSummary {
+    pub output_name: String,
+    pub brightness: Vec<LearnedPointSummary>,
+    pub dim: Vec<LearnedPointSummary>,
+    pub temperature: Vec<LearnedPointSummary>,
+}
+
+fn summarize_entries(entries: &[StoredEntry]) -> Vec<LearnedPointSummary> {
+    entries
+        .iter()
+        .map(|e| LearnedPointSummary {
+            als: match &e.als {
+                StoredAls::Value(v) => *v,
+                StoredAls::Profile(_) => 0,
+            },
+            luma: e.luma,
+            value: e.brightness,
+            max_value: e.max_value.map(|m| m.get()),
+        })
+        .collect()
+}
+
+pub fn get_learned_summary(output_name: &str) -> Result<LearnedDataSummary> {
+    let path = Data::path(output_name)?;
+    let stored = Data::read_file(&path)?.unwrap_or(StoredData {
+        output_name: output_name.to_string(),
+        entries: StoredEntries::Grouped(StoredEntryGroups::default()),
+        legacy_entries_v1: None,
+    });
+    let (brightness, dim, temperature) = match stored.entries {
+        StoredEntries::Legacy(entries) => (summarize_entries(&entries), Vec::new(), Vec::new()),
+        StoredEntries::Grouped(groups) => (
+            summarize_entries(&groups.brightness),
+            summarize_entries(&groups.dim),
+            summarize_entries(&groups.temperature),
+        ),
+    };
+    Ok(LearnedDataSummary {
+        output_name: stored.output_name,
+        brightness,
+        dim,
+        temperature,
+    })
+}
+
+pub fn delete_learned_entry(output_name: &str, kind: &str, index: usize) -> Result<()> {
+    let path = Data::path(output_name)?;
+    let Some(mut stored) = Data::read_file(&path)? else {
+        anyhow::bail!("No learned data found for '{output_name}'");
+    };
+    if let StoredEntries::Legacy(entries) = &mut stored.entries {
+        stored.entries = StoredEntries::Grouped(StoredEntryGroups {
+            brightness: std::mem::take(entries),
+            ..Default::default()
+        });
+    }
+    let StoredEntries::Grouped(groups) = &mut stored.entries else {
+        unreachable!()
+    };
+    let target = match kind {
+        "brightness" => &mut groups.brightness,
+        "dim" => &mut groups.dim,
+        "temperature" => &mut groups.temperature,
+        _ => anyhow::bail!("Unknown learned data kind '{kind}'"),
+    };
+    anyhow::ensure!(index < target.len(), "Index {index} out of range");
+    target.remove(index);
+    Data::save_to_path(&stored, &path)
+}
+
+pub fn clear_learned_entries(output_name: &str, kind: &str) -> Result<()> {
+    let path = Data::path(output_name)?;
+    let Some(mut stored) = Data::read_file(&path)? else {
+        return Ok(());
+    };
+    if let StoredEntries::Legacy(entries) = &mut stored.entries {
+        stored.entries = StoredEntries::Grouped(StoredEntryGroups {
+            brightness: std::mem::take(entries),
+            ..Default::default()
+        });
+    }
+    let StoredEntries::Grouped(groups) = &mut stored.entries else {
+        unreachable!()
+    };
+    match kind {
+        "brightness" => groups.brightness.clear(),
+        "dim" => groups.dim.clear(),
+        "temperature" => groups.temperature.clear(),
+        "all" => {
+            groups.brightness.clear();
+            groups.dim.clear();
+            groups.temperature.clear();
+        }
+        _ => anyhow::bail!("Unknown learned data kind '{kind}'"),
+    }
+    Data::save_to_path(&stored, &path)
+}
+
 impl Serialize for Data {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where

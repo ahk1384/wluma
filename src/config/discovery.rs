@@ -64,6 +64,8 @@ pub fn outputs() -> Vec<app::Output> {
                 capturer: app::Capturer::Auto,
                 vulkan_device: app::VulkanDevice::Auto,
                 min_brightness: 1,
+                min_brightness_percent: None,
+                max_brightness_percent: None,
                 kind: app::BacklightKind::Display,
                 predictor: app::Predictor::Adaptive,
                 als_direction: crate::predictor::AlsDirection::Increasing,
@@ -102,6 +104,8 @@ pub fn outputs() -> Vec<app::Output> {
                         capturer: app::Capturer::Auto,
                         vulkan_device: app::VulkanDevice::Auto,
                         min_brightness: 1,
+                        min_brightness_percent: None,
+                        max_brightness_percent: None,
                         predictor: app::Predictor::Adaptive,
                         gamma: true,
                         enabled: true,
@@ -143,6 +147,8 @@ fn keyboards() -> Vec<app::Output> {
                 capturer: app::Capturer::None,
                 vulkan_device: app::VulkanDevice::Auto,
                 min_brightness: 0,
+                min_brightness_percent: None,
+                max_brightness_percent: None,
                 kind: app::BacklightKind::Keyboard,
                 predictor: app::Predictor::Adaptive,
                 als_direction: crate::predictor::AlsDirection::Decreasing,
@@ -385,6 +391,8 @@ fn apply_overrides(detected: &mut app::Output, configured: app::Output) {
             detected.vulkan_device = configured.vulkan_device;
             detected.predictor = configured.predictor;
             detected.gamma = configured.gamma;
+            detected.min_brightness_percent = configured.min_brightness_percent;
+            detected.max_brightness_percent = configured.max_brightness_percent;
         }
         (app::Output::DdcUtil(detected), app::Output::DdcUtil(configured)) => {
             detected.name = configured.name;
@@ -396,18 +404,24 @@ fn apply_overrides(detected: &mut app::Output, configured: app::Output) {
             detected.vulkan_device = configured.vulkan_device;
             detected.predictor = configured.predictor;
             detected.gamma = configured.gamma;
+            detected.min_brightness_percent = configured.min_brightness_percent;
+            detected.max_brightness_percent = configured.max_brightness_percent;
         }
         (app::Output::Backlight(detected), app::Output::DdcUtil(configured)) => {
             detected.capturer = configured.capturer;
             detected.vulkan_device = configured.vulkan_device;
             detected.predictor = configured.predictor;
             detected.gamma = configured.gamma;
+            detected.min_brightness_percent = configured.min_brightness_percent;
+            detected.max_brightness_percent = configured.max_brightness_percent;
         }
         (app::Output::DdcUtil(detected), app::Output::Backlight(configured)) => {
             detected.capturer = configured.capturer;
             detected.vulkan_device = configured.vulkan_device;
             detected.predictor = configured.predictor;
             detected.gamma = configured.gamma;
+            detected.min_brightness_percent = configured.min_brightness_percent;
+            detected.max_brightness_percent = configured.max_brightness_percent;
         }
     }
 }
@@ -444,6 +458,8 @@ mod tests {
             capturer,
             vulkan_device: app::VulkanDevice::Auto,
             min_brightness: 1,
+            min_brightness_percent: None,
+            max_brightness_percent: None,
             kind: app::BacklightKind::Display,
             predictor: app::Predictor::Adaptive,
             als_direction: crate::predictor::AlsDirection::Increasing,
@@ -597,6 +613,8 @@ mod tests {
             capturer: app::Capturer::None,
             vulkan_device: app::VulkanDevice::Auto,
             min_brightness: 1,
+            min_brightness_percent: None,
+            max_brightness_percent: None,
             predictor: app::Predictor::Adaptive,
             gamma: false,
             enabled: true,
@@ -608,6 +626,8 @@ mod tests {
             capturer: app::Capturer::Auto,
             vulkan_device: app::VulkanDevice::Auto,
             min_brightness: 1,
+            min_brightness_percent: None,
+            max_brightness_percent: None,
             predictor: app::Predictor::Adaptive,
             gamma: true,
             enabled: true,

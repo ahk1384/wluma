@@ -13,6 +13,10 @@ Commands:
   pause [OUTPUT | --all] [--for DURATION]
   resume [OUTPUT | --all]
   toggle [OUTPUT | --all]
+  reload
+  profile [list | set NAME | next]
+  limits set [OUTPUT | --all] MIN% MAX%
+  teach OUTPUT
   watch [--json]
   version
   help
@@ -90,6 +94,20 @@ pub fn parse() -> Result<Mode> {
         [command, target] if command == "toggle" => {
             let target = if target == "--all" { "*" } else { target };
             command_mode(&format!("toggle\t{target}"), false)
+        }
+        [command] if command == "reload" => command_mode("reload", false),
+        [command, sub] if command == "profile" && (sub == "list" || sub == "next") => {
+            command_mode(&format!("profile\t{sub}"), false)
+        }
+        [command, sub, name] if command == "profile" && sub == "set" => {
+            command_mode(&format!("profile\tset\t{name}"), false)
+        }
+        [command, sub, target, min, max] if command == "limits" && sub == "set" => {
+            let target = if target == "--all" { "*" } else { target };
+            command_mode(&format!("limits\tset\t{target}\t{min}\t{max}"), false)
+        }
+        [command, output] if command == "teach" => {
+            command_mode(&format!("learn-data\tteach\t{output}"), false)
         }
         [command] if command == "watch" => command_mode("watch", true),
         [command, flag] if command == "watch" && flag == "--json" => {

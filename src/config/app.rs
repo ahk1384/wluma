@@ -162,6 +162,8 @@ pub struct BacklightOutput {
     pub capturer: Capturer,
     pub vulkan_device: VulkanDevice,
     pub min_brightness: u64,
+    pub min_brightness_percent: Option<u8>,
+    pub max_brightness_percent: Option<u8>,
     pub kind: BacklightKind,
     pub predictor: Predictor,
     pub als_direction: crate::predictor::AlsDirection,
@@ -177,6 +179,8 @@ impl fmt::Debug for BacklightOutput {
             .field("capturer", &self.capturer)
             .field("vulkan_device", &self.vulkan_device)
             .field("min_brightness", &self.min_brightness)
+            .field("min_brightness_percent", &self.min_brightness_percent)
+            .field("max_brightness_percent", &self.max_brightness_percent)
             .field("kind", &self.kind)
             .field("predictor", &self.predictor)
             .field("gamma", &self.gamma)
@@ -193,6 +197,8 @@ pub struct DdcUtilOutput {
     pub capturer: Capturer,
     pub vulkan_device: VulkanDevice,
     pub min_brightness: u64,
+    pub min_brightness_percent: Option<u8>,
+    pub max_brightness_percent: Option<u8>,
     pub predictor: Predictor,
     pub gamma: bool,
     pub enabled: bool,
@@ -217,10 +223,105 @@ pub struct Idle {
     pub battery: IdleProfile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub min_brightness: u8,
+    pub max_brightness: u8,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            min_brightness: 1,
+            max_brightness: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PowerProfile {
+    pub min_brightness: Option<u8>,
+    pub max_brightness: Option<u8>,
+    pub reduction: u8,
+    pub offset: i8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Power {
+    pub ac: PowerProfile,
+    pub battery: PowerProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Transition {
+    pub duration_ms: Option<u64>,
+    pub hysteresis_percent: u8,
+    pub manual_grace_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GammaSchedule {
+    pub enabled: bool,
+    pub day_temperature: u32,
+    pub night_temperature: u32,
+    pub night_start_minutes: u16,
+    pub night_end_minutes: u16,
+}
+
+impl Default for GammaSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            day_temperature: 6500,
+            night_temperature: 4000,
+            night_start_minutes: 20 * 60,
+            night_end_minutes: 6 * 60 + 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProfile {
+    pub name: String,
+    pub brightness_reduction: u8,
+    pub min_brightness: Option<u8>,
+    pub max_brightness: Option<u8>,
+    pub dim: Option<u8>,
+    pub temperature: Option<u32>,
+    pub pause_auto: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleMatch {
+    Fullscreen,
+    App(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleAction {
+    Pause,
+    Profile(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub name: String,
+    pub enabled: bool,
+    pub matcher: RuleMatch,
+    pub action: RuleAction,
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub als: Als,
     pub idle: Option<Idle>,
+    pub limits: Limits,
+    pub power: Power,
+    pub transition: Transition,
+    pub gamma_schedule: GammaSchedule,
+    pub active_profile: Option<String>,
+    pub profiles: Vec<CustomProfile>,
+    pub rules: Vec<Rule>,
     pub output: Vec<Output>,
 }
 

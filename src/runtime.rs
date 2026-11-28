@@ -1,17 +1,28 @@
-use crate::{als, brightness, config, frame, gamma, idle, predictor};
+use crate::{als, brightness, config, frame, gamma, idle, predictor, rules};
 use anyhow::Result;
+use chrono::Timelike;
 use futures_util::future::join_all;
 use smol::channel::{self, Receiver, Sender};
 use smol::Task;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TOPOLOGY_SETTLE_INTERVAL: Duration = Duration::from_secs(2);
 const DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const START_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Default)]
+pub struct PolicyConfig {
+    pub limits: config::Limits,
+    pub power: config::Power,
+    pub transition: config::Transition,
+    pub gamma_schedule: config::GammaSchedule,
+    pub active_profile: Option<String>,
+    pub profiles: Vec<config::CustomProfile>,
+}
 
 pub struct Runtime {
     configured: Vec<config::Output>,
@@ -31,6 +42,12 @@ pub struct Runtime {
     idle: Option<config::Idle>,
     idle_events: Option<Receiver<idle::Event>>,
     idle_brightness: Option<u8>,
+    power_source: idle::PowerSource,
+    policy_config: PolicyConfig,
+    shared_rules: Option<Arc<Mutex<Vec<config::Rule>>>>,
+    rule_events: Option<Receiver<Option<rules::ActiveMatch>>>,
+    active_rule: Option<rules::ActiveMatch>,
+    last_scheduled_temp: Option<u32>,
     fatal_errors: Receiver<String>,
     fatal_error_tx: Sender<String>,
 }
@@ -54,11 +71,9 @@ impl Runtime {
         registrations: Sender<Sender<als::Reading>>,
         commands: Receiver<crate::control::Command>,
         status: crate::control::Hub,
-        idle: Option<(config::Idle, Receiver<idle::Event>)>,
+        idle_events: Option<Receiver<idle::Event>>,
+        idle: Option<config::Idle>,
     ) -> Self {
-        let (idle, idle_events) = idle.map_or((None, None), |(config, events)| {
-            (Some(config), Some(events))
-        });
         let (fatal_error_tx, fatal_errors) = channel::unbounded();
         Self {
             configured,
@@ -78,15 +93,52 @@ impl Runtime {
             idle,
             idle_events,
             idle_brightness: None,
+            power_source: idle::PowerSource::Ac,
+            policy_config: PolicyConfig::default(),
+            shared_rules: None,
+            rule_events: None,
+            active_rule: None,
+            last_scheduled_temp: None,
             fatal_errors,
             fatal_error_tx,
         }
+    }
+
+    pub fn with_policy_config(mut self, policy_config: PolicyConfig) -> Self {
+        self.policy_config = policy_config;
+        self.sync_profile_status();
+        self
+    }
+
+    pub fn with_rules(
+        mut self,
+        shared_rules: Arc<Mutex<Vec<config::Rule>>>,
+        rule_events: Receiver<Option<rules::ActiveMatch>>,
+    ) -> Self {
+        self.shared_rules = Some(shared_rules);
+        self.rule_events = Some(rule_events);
+        self
+    }
+
+    fn sync_profile_status(&self) {
+        let profiles = self
+            .policy_config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        self.status.set_profile_info(
+            self.policy_config.active_profile.clone(),
+            profiles,
+            self.active_rule.as_ref().map(|r| r.rule_name.clone()),
+        );
     }
 
     pub async fn run(&mut self) -> Result<()> {
         enum Event {
             Command(Result<crate::control::Command, smol::channel::RecvError>),
             Idle(Result<idle::Event, smol::channel::RecvError>),
+            Rule(Result<Option<rules::ActiveMatch>, smol::channel::RecvError>),
             Fatal(String),
             Tick,
         }
@@ -107,14 +159,22 @@ impl Runtime {
                                 None => std::future::pending().await,
                             }
                         },
-                        async {
-                            Event::Fatal(
-                                self.fatal_errors
-                                    .recv()
-                                    .await
-                                    .expect("runtime retains the fatal error sender"),
-                            )
-                        },
+                        smol::future::race(
+                            async {
+                                match &self.rule_events {
+                                    Some(events) => Event::Rule(events.recv().await),
+                                    None => std::future::pending().await,
+                                }
+                            },
+                            async {
+                                Event::Fatal(
+                                    self.fatal_errors
+                                        .recv()
+                                        .await
+                                        .expect("runtime retains the fatal error sender"),
+                                )
+                            },
+                        ),
                     ),
                 ),
             )
@@ -124,6 +184,12 @@ impl Runtime {
                 Event::Command(Err(_)) => return Ok(()),
                 Event::Idle(Ok(event)) => self.idle_event(event).await,
                 Event::Idle(Err(_)) => self.idle_events = None,
+                Event::Rule(Ok(matched)) => {
+                    self.active_rule = matched;
+                    self.sync_profile_status();
+                    self.apply_policies_to_all_sessions().await;
+                }
+                Event::Rule(Err(_)) => self.rule_events = None,
                 Event::Fatal(error) => anyhow::bail!(error),
                 Event::Tick => self.step().await,
             }
@@ -148,19 +214,25 @@ impl Runtime {
     async fn idle_event(&mut self, event: idle::Event) {
         let result = match event {
             idle::Event::PowerSourceChanged(source) => {
-                let idle = self
-                    .idle
-                    .expect("Power source event received without idle configuration");
-                let (name, profile) = match source {
-                    idle::PowerSource::Ac => ("ac", idle.ac),
-                    idle::PowerSource::Battery => ("battery", idle.battery),
+                self.power_source = source;
+                let source_name = match source {
+                    idle::PowerSource::Ac => "ac",
+                    idle::PowerSource::Battery => "battery",
                 };
-                self.status.set_idle_profile(
-                    name,
-                    profile.enabled,
-                    profile.timeout,
-                    profile.brightness,
-                );
+                self.status.set_power_source(source_name);
+                if let Some(idle) = self.idle {
+                    let profile = match source {
+                        idle::PowerSource::Ac => idle.ac,
+                        idle::PowerSource::Battery => idle.battery,
+                    };
+                    self.status.set_idle_profile(
+                        source_name,
+                        profile.enabled,
+                        profile.timeout,
+                        profile.brightness,
+                    );
+                }
+                self.apply_policies_to_all_sessions().await;
                 return;
             }
             idle::Event::Idled(source) => {
@@ -279,6 +351,81 @@ impl Runtime {
                     .await?;
                 Ok("ok".to_string())
             }
+            Action::Reload => {
+                self.reload_config().await.map_err(|e| format!("{e:#}"))?;
+                Ok("ok".to_string())
+            }
+            Action::ProfileList => {
+                serde_json::to_string(&self.policy_config.profiles.iter().map(|p| &p.name).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())
+            }
+            Action::ProfileSet(name) => {
+                if let Some(ref profile_name) = name {
+                    if !self
+                        .policy_config
+                        .profiles
+                        .iter()
+                        .any(|p| &p.name == profile_name)
+                    {
+                        return Err(format!("unknown profile '{profile_name}'"));
+                    }
+                }
+                self.policy_config.active_profile = name.clone();
+                if let Err(err) = persist_active_profile(name.as_deref()) {
+                    log::warn!("Unable to persist active profile: {err:#}");
+                }
+                self.sync_profile_status();
+                self.apply_policies_to_all_sessions().await;
+                Ok(name.unwrap_or_else(|| "auto".to_string()))
+            }
+            Action::ProfileNext => {
+                let next = next_profile_name(
+                    &self.policy_config.profiles,
+                    self.policy_config.active_profile.as_deref(),
+                );
+                self.policy_config.active_profile = next.clone();
+                if let Err(err) = persist_active_profile(next.as_deref()) {
+                    log::warn!("Unable to persist active profile: {err:#}");
+                }
+                self.sync_profile_status();
+                self.apply_policies_to_all_sessions().await;
+                Ok(next.unwrap_or_else(|| "auto".to_string()))
+            }
+            Action::SetLimits(target, min, max) => {
+                if let Err(err) = persist_limits(target.as_deref(), min, max) {
+                    return Err(format!("unable to persist limits: {err:#}"));
+                }
+                self.reload_config().await.map_err(|e| format!("{e:#}"))?;
+                Ok("ok".to_string())
+            }
+            Action::LearnGet(output) => {
+                let summary = predictor::data::get_learned_summary(&output)
+                    .map_err(|e| format!("{e:#}"))?;
+                serde_json::to_string(&summary).map_err(|e| e.to_string())
+            }
+            Action::LearnDelete(output, kind, index) => {
+                predictor::data::delete_learned_entry(&output, &kind, index)
+                    .map_err(|e| format!("{e:#}"))?;
+                if let Some(session) = self.sessions.get(&output) {
+                    session.lifetime.invalidate();
+                }
+                self.reconcile().await;
+                Ok("ok".to_string())
+            }
+            Action::LearnClear(output, kind) => {
+                predictor::data::clear_learned_entries(&output, &kind)
+                    .map_err(|e| format!("{e:#}"))?;
+                if let Some(session) = self.sessions.get(&output) {
+                    session.lifetime.invalidate();
+                }
+                self.reconcile().await;
+                Ok("ok".to_string())
+            }
+            Action::LearnTeach(output) => {
+                self.output_command(&output, brightness::CommandAction::Teach)
+                    .await?;
+                Ok("ok".to_string())
+            }
         }
     }
 
@@ -381,6 +528,11 @@ impl Runtime {
             self.discover().await;
         }
         self.reconcile().await;
+        let current_sched_temp = scheduled_temperature(&self.policy_config.gamma_schedule);
+        if current_sched_temp != self.last_scheduled_temp {
+            self.last_scheduled_temp = current_sched_temp;
+            self.apply_gamma_policies().await;
+        }
     }
 
     async fn discover(&mut self) {
@@ -493,6 +645,18 @@ impl Runtime {
             {
                 Ok(session) => {
                     log::info!("Started using output '{name}'");
+                    let b_policy = self.compute_brightness_policy(&session.output);
+                    let _ = send_command(
+                        &session.commands,
+                        brightness::CommandAction::SetPolicy(b_policy),
+                    )
+                    .await;
+                    if session.gamma_commands.is_some() {
+                        let g_policy = self.compute_gamma_policy();
+                        let _ = self
+                            .gamma_output_command(&name, gamma::CommandAction::SetPolicy(g_policy))
+                            .await;
+                    }
                     self.sessions.insert(name.clone(), session);
                     self.failures.remove(&name);
                     self.started.insert(name);
@@ -806,6 +970,279 @@ fn output_name(output: &config::Output) -> &str {
     }
 }
 
+fn output_percent_limits(output: &config::Output) -> (Option<u8>, Option<u8>) {
+    match output {
+        config::Output::Backlight(output) => {
+            (output.min_brightness_percent, output.max_brightness_percent)
+        }
+        config::Output::DdcUtil(output) => {
+            (output.min_brightness_percent, output.max_brightness_percent)
+        }
+    }
+}
+
+impl Runtime {
+    fn active_custom_profile(&self) -> Option<&config::CustomProfile> {
+        let name = match self.active_rule.as_ref().map(|r| &r.action) {
+            Some(config::RuleAction::Profile(profile_name)) => Some(profile_name.as_str()),
+            _ => self.policy_config.active_profile.as_deref(),
+        }?;
+        self.policy_config
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+    }
+
+    fn rule_forces_pause(&self) -> bool {
+        matches!(
+            self.active_rule.as_ref().map(|r| &r.action),
+            Some(config::RuleAction::Pause)
+        ) || self
+            .active_custom_profile()
+            .is_some_and(|p| p.pause_auto)
+    }
+
+    fn compute_brightness_policy(&self, output: &config::Output) -> brightness::Policy {
+        let rule_pause = self.rule_forces_pause();
+        if is_keyboard(output) {
+            return brightness::Policy {
+                min_percent: 0,
+                max_percent: 100,
+                reduction_percent: 0,
+                offset_percent: 0,
+                transition_duration_ms: self.policy_config.transition.duration_ms,
+                hysteresis_percent: self.policy_config.transition.hysteresis_percent,
+                manual_grace: Duration::from_secs(self.policy_config.transition.manual_grace_secs),
+                rule_pause,
+            };
+        }
+
+        let (out_min, out_max) = output_percent_limits(output);
+        let power_profile = match self.power_source {
+            idle::PowerSource::Ac => self.policy_config.power.ac,
+            idle::PowerSource::Battery => self.policy_config.power.battery,
+        };
+
+        let mut min_percent = out_min.unwrap_or(self.policy_config.limits.min_brightness);
+        let mut max_percent = out_max.unwrap_or(self.policy_config.limits.max_brightness);
+        if let Some(p_min) = power_profile.min_brightness {
+            min_percent = min_percent.max(p_min);
+        }
+        if let Some(p_max) = power_profile.max_brightness {
+            max_percent = max_percent.min(p_max);
+        }
+        let mut reduction_percent = power_profile.reduction;
+        let mut offset_percent = power_profile.offset;
+
+        if let Some(profile) = self.active_custom_profile() {
+            if let Some(p_min) = profile.min_brightness {
+                min_percent = p_min;
+            }
+            if let Some(p_max) = profile.max_brightness {
+                max_percent = p_max;
+            }
+            reduction_percent = profile.brightness_reduction;
+            offset_percent = 0;
+        }
+        if min_percent > max_percent {
+            max_percent = min_percent;
+        }
+
+        brightness::Policy {
+            min_percent,
+            max_percent,
+            reduction_percent,
+            offset_percent,
+            transition_duration_ms: self.policy_config.transition.duration_ms,
+            hysteresis_percent: self.policy_config.transition.hysteresis_percent,
+            manual_grace: Duration::from_secs(self.policy_config.transition.manual_grace_secs),
+            rule_pause,
+        }
+    }
+
+    fn compute_gamma_policy(&self) -> gamma::GammaPolicy {
+        let profile = self.active_custom_profile();
+        gamma::GammaPolicy {
+            forced_dim: profile.and_then(|p| p.dim),
+            forced_temperature: profile.and_then(|p| p.temperature),
+            scheduled_temperature: scheduled_temperature(&self.policy_config.gamma_schedule),
+            rule_pause: self.rule_forces_pause(),
+            transition_duration_ms: self.policy_config.transition.duration_ms,
+        }
+    }
+
+    async fn apply_policies_to_all_sessions(&self) {
+        let gamma_policy = self.compute_gamma_policy();
+        for (name, session) in &self.sessions {
+            let b_policy = self.compute_brightness_policy(&session.output);
+            let _ = send_command(
+                &session.commands,
+                brightness::CommandAction::SetPolicy(b_policy),
+            )
+            .await;
+            if session.gamma_commands.is_some() {
+                let _ = self
+                    .gamma_output_command(name, gamma::CommandAction::SetPolicy(gamma_policy))
+                    .await;
+            }
+        }
+    }
+
+    async fn apply_gamma_policies(&self) {
+        let gamma_policy = self.compute_gamma_policy();
+        for (name, session) in &self.sessions {
+            if session.gamma_commands.is_some() {
+                let _ = self
+                    .gamma_output_command(name, gamma::CommandAction::SetPolicy(gamma_policy))
+                    .await;
+            }
+        }
+    }
+
+    async fn reload_config(&mut self) -> Result<()> {
+        let new_config = config::load()?;
+        self.configured = new_config.output;
+        self.idle = new_config.idle;
+        match self.idle {
+            Some(idle) => {
+                let (name, profile) = match self.power_source {
+                    idle::PowerSource::Ac => ("ac", idle.ac),
+                    idle::PowerSource::Battery => ("battery", idle.battery),
+                };
+                self.status.set_idle_profile(
+                    name,
+                    profile.enabled,
+                    profile.timeout,
+                    profile.brightness,
+                );
+            }
+            None => self.status.clear_idle_profile(),
+        }
+        self.policy_config = PolicyConfig {
+            limits: new_config.limits,
+            power: new_config.power,
+            transition: new_config.transition,
+            gamma_schedule: new_config.gamma_schedule,
+            active_profile: new_config.active_profile,
+            profiles: new_config.profiles,
+        };
+        if let Some(shared_rules) = &self.shared_rules {
+            *shared_rules.lock().unwrap() = new_config.rules;
+        }
+        self.sync_profile_status();
+        self.discover().await;
+        self.reconcile().await;
+        self.apply_policies_to_all_sessions().await;
+        Ok(())
+    }
+}
+
+fn scheduled_temperature(schedule: &config::GammaSchedule) -> Option<u32> {
+    if !schedule.enabled {
+        return None;
+    }
+    let now = chrono::Local::now().time();
+    let minutes = (now.hour() * 60 + now.minute()) as u16;
+    let start = schedule.night_start_minutes;
+    let end = schedule.night_end_minutes;
+    let is_night = if start <= end {
+        minutes >= start && minutes < end
+    } else {
+        minutes >= start || minutes < end
+    };
+    Some(if is_night {
+        schedule.night_temperature
+    } else {
+        schedule.day_temperature
+    })
+}
+
+fn next_profile_name(
+    profiles: &[config::CustomProfile],
+    current: Option<&str>,
+) -> Option<String> {
+    if profiles.is_empty() {
+        return None;
+    }
+    match current {
+        None => Some(profiles[0].name.clone()),
+        Some(name) => {
+            let idx = profiles.iter().position(|p| p.name == name);
+            match idx {
+                Some(i) if i + 1 < profiles.len() => Some(profiles[i + 1].name.clone()),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn persist_active_profile(name: Option<&str>) -> Result<()> {
+    let mut cfg = config::load_file_config()?;
+    cfg.active_profile = name.map(str::to_string);
+    config::save_file_config(&cfg)
+}
+
+fn persist_limits(target: Option<&str>, min: u8, max: u8) -> Result<()> {
+    let mut cfg = config::load_file_config()?;
+    match target {
+        None => {
+            let limits = cfg.limits.get_or_insert_with(Default::default);
+            limits.min_brightness = Some(min);
+            limits.max_brightness = Some(max);
+        }
+        Some(name) => {
+            let mut updated = false;
+            for b in &mut cfg.output.backlight {
+                if b.name == name {
+                    b.min_brightness = Some(min);
+                    b.max_brightness = Some(max);
+                    updated = true;
+                }
+            }
+            for d in &mut cfg.output.ddcutil {
+                if d.name == name {
+                    d.min_brightness = Some(min);
+                    d.max_brightness = Some(max);
+                    updated = true;
+                }
+            }
+            if !updated {
+                let detected = config::detected_outputs(Vec::new());
+                match detected.into_iter().find(|o| output_name(o) == name) {
+                    Some(config::Output::Backlight(_)) => {
+                        cfg.output.backlight.push(config::file::BacklightOutput {
+                            name: name.to_string(),
+                            path: None,
+                            capturer: None,
+                            vulkan_device: None,
+                            predictor: None,
+                            gamma: None,
+                            enabled: None,
+                            min_brightness: Some(min),
+                            max_brightness: Some(max),
+                        });
+                    }
+                    Some(config::Output::DdcUtil(_)) => {
+                        cfg.output.ddcutil.push(config::file::DdcUtilOutput {
+                            name: name.to_string(),
+                            identifier: None,
+                            capturer: None,
+                            vulkan_device: None,
+                            predictor: None,
+                            gamma: None,
+                            enabled: None,
+                            min_brightness: Some(min),
+                            max_brightness: Some(max),
+                        });
+                    }
+                    None => anyhow::bail!("unknown output '{name}'"),
+                }
+            }
+        }
+    }
+    config::save_file_config(&cfg)
+}
+
 fn is_keyboard(output: &config::Output) -> bool {
     matches!(output, config::Output::Backlight(output) if output.kind == config::BacklightKind::Keyboard)
 }
@@ -849,6 +1286,7 @@ mod tests {
             commands,
             crate::control::Hub::new("none"),
             None,
+            None,
         );
         runtime.idle_brightness = idle.then_some(30);
         runtime
@@ -863,6 +1301,8 @@ mod tests {
                 capturer: config::Capturer::None,
                 vulkan_device: config::VulkanDevice::Auto,
                 min_brightness: 1,
+                min_brightness_percent: None,
+                max_brightness_percent: None,
                 predictor: config::Predictor::Adaptive,
                 gamma: false,
                 enabled: true,
@@ -874,6 +1314,8 @@ mod tests {
                 capturer: config::Capturer::None,
                 vulkan_device: config::VulkanDevice::Auto,
                 min_brightness: 1,
+                min_brightness_percent: None,
+                max_brightness_percent: None,
                 kind: config::BacklightKind::Display,
                 predictor: config::Predictor::Adaptive,
                 als_direction: predictor::AlsDirection::Increasing,
@@ -940,6 +1382,8 @@ mod tests {
                     capturer: config::Capturer::None,
                     vulkan_device: config::VulkanDevice::Auto,
                     min_brightness: 1,
+                    min_brightness_percent: None,
+                    max_brightness_percent: None,
                     kind: config::BacklightKind::Display,
                     predictor: config::Predictor::Manual { points: Vec::new() },
                     als_direction: predictor::AlsDirection::Increasing,

@@ -127,6 +127,11 @@ pub fn run(ac_timeout: Option<Duration>, battery_timeout: Option<Duration>, even
         battery_timeout.is_some(),
     ));
     monitor_power(state.clone());
+    if ac_timeout.is_none() && battery_timeout.is_none() {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
     loop {
         let wayland_error = match run_wayland(ac_timeout, battery_timeout, state.clone()) {
             Ok(()) => anyhow!("Wayland idle notifier stopped"),

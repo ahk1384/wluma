@@ -1,0 +1,16 @@
+[package]
+name = "wluma-ui"
+version = "0.1.0"
+edition = "2021"
+license = "ISC"
+
+[dependencies]
+anyhow = "~1.0"
+gtk4 = { version = "0.11", features = ["v4_16"] }
+libadwaita = { version = "0.9", features = ["v1_6"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+dbus = "~0.9"
+serde = { version = "~1.0", features = ["derive"] }
+serde_json = "~1.0"
+toml = "~1.1"
+xdg = "~3.0"

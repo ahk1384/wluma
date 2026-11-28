@@ -52,6 +52,15 @@ pub enum Action {
     Pause(Option<String>, Option<Duration>),
     Resume(Option<String>),
     Toggle(Option<String>),
+    Reload,
+    ProfileList,
+    ProfileSet(Option<String>),
+    ProfileNext,
+    SetLimits(Option<String>, u8, u8),
+    LearnGet(String),
+    LearnDelete(String, String, usize),
+    LearnClear(String, String),
+    LearnTeach(String),
 }
 
 pub struct Command {
@@ -70,6 +79,10 @@ pub struct Hub(Arc<Mutex<State>>);
 struct State {
     als: AlsStatus,
     idle: IdleStatus,
+    power_source: String,
+    active_profile: Option<String>,
+    active_rule: Option<String>,
+    profiles: Vec<String>,
     screens: BTreeMap<String, ScreenStatus>,
     monitors: BTreeMap<String, MonitorStatus>,
     watchers: Vec<Sender<Snapshot>>,
@@ -100,16 +113,26 @@ struct ScreenStatus {
 struct MonitorStatus {
     kind: String,
     brightness: Option<u8>,
+    raw_prediction: Option<u8>,
     dim: Option<u8>,
     temperature: Option<u32>,
+    min_percent: u8,
+    max_percent: u8,
+    reduction_percent: u8,
     manual_pause: bool,
     idle_pause: bool,
+    rule_pause: bool,
+    pause_remaining_secs: Option<u64>,
 }
 
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     als: AlsStatus,
     idle: IdleStatus,
+    power_source: String,
+    active_profile: Option<String>,
+    active_rule: Option<String>,
+    profiles: Vec<String>,
     screens: BTreeMap<String, ScreenStatus>,
     monitors: BTreeMap<String, MonitorStatus>,
 }
@@ -128,6 +151,10 @@ impl Hub {
                 brightness: None,
                 idled: false,
             },
+            power_source: "ac".to_string(),
+            active_profile: None,
+            active_rule: None,
+            profiles: Vec::new(),
             screens: BTreeMap::new(),
             monitors: BTreeMap::new(),
             watchers: Vec::new(),
@@ -141,6 +168,25 @@ impl Hub {
         });
     }
 
+    pub fn set_power_source(&self, source: &str) {
+        self.change(|state| {
+            state.power_source = source.to_string();
+        });
+    }
+
+    pub fn set_profile_info(
+        &self,
+        active_profile: Option<String>,
+        profiles: Vec<String>,
+        active_rule: Option<String>,
+    ) {
+        self.change(|state| {
+            state.active_profile = active_profile;
+            state.profiles = profiles;
+            state.active_rule = active_rule;
+        });
+    }
+
     pub fn add_output(&self, name: &str, kind: &str, capturer: Option<&str>) {
         self.change(|state| {
             state.monitors.insert(
@@ -148,10 +194,16 @@ impl Hub {
                 MonitorStatus {
                     kind: kind.to_string(),
                     brightness: None,
+                    raw_prediction: None,
                     dim: None,
                     temperature: None,
+                    min_percent: 0,
+                    max_percent: 100,
+                    reduction_percent: 0,
                     manual_pause: false,
                     idle_pause: false,
+                    rule_pause: false,
+                    pause_remaining_secs: None,
                 },
             );
             if let Some(capturer) = capturer {
@@ -232,12 +284,62 @@ impl Hub {
         });
     }
 
+    pub fn set_rule_pause(&self, name: &str, rule_pause: bool) {
+        self.change(|state| {
+            if let Some(monitor) = state.monitors.get_mut(name) {
+                monitor.rule_pause = rule_pause;
+            }
+        });
+    }
+
+    pub fn set_pause_remaining(&self, name: &str, remaining_secs: Option<u64>) {
+        self.change(|state| {
+            if let Some(monitor) = state.monitors.get_mut(name) {
+                monitor.pause_remaining_secs = remaining_secs;
+            }
+        });
+    }
+
+    pub fn set_output_policy(
+        &self,
+        name: &str,
+        min_percent: u8,
+        max_percent: u8,
+        reduction_percent: u8,
+    ) {
+        self.change(|state| {
+            if let Some(monitor) = state.monitors.get_mut(name) {
+                monitor.min_percent = min_percent;
+                monitor.max_percent = max_percent;
+                monitor.reduction_percent = reduction_percent;
+            }
+        });
+    }
+
+    pub fn set_raw_prediction(&self, name: &str, raw_percent: Option<u8>) {
+        self.change(|state| {
+            if let Some(monitor) = state.monitors.get_mut(name) {
+                monitor.raw_prediction = raw_percent;
+            }
+        });
+    }
+
     pub fn set_idle_profile(&self, source: &str, enabled: bool, timeout: u64, brightness: u8) {
         self.change(|state| {
             state.idle.source = Some(source.to_string());
             state.idle.enabled = enabled;
             state.idle.timeout = Some(timeout);
             state.idle.brightness = Some(brightness);
+            state.power_source = source.to_string();
+        });
+    }
+
+    pub fn clear_idle_profile(&self) {
+        self.change(|state| {
+            state.idle.enabled = false;
+            state.idle.timeout = None;
+            state.idle.brightness = None;
+            state.idle.idled = false;
         });
     }
 
@@ -275,6 +377,10 @@ impl State {
         Snapshot {
             als: self.als.clone(),
             idle: self.idle.clone(),
+            power_source: self.power_source.clone(),
+            active_profile: self.active_profile.clone(),
+            active_rule: self.active_rule.clone(),
+            profiles: self.profiles.clone(),
             screens: self.screens.clone(),
             monitors: self.monitors.clone(),
         }
@@ -454,6 +560,26 @@ fn parse_action(fields: &[&str]) -> Result<Action> {
         )),
         ["resume", target] => Ok(Action::Resume(parse_target(target))),
         ["toggle", target] => Ok(Action::Toggle(parse_target(target))),
+        ["reload"] => Ok(Action::Reload),
+        ["profile", "list"] => Ok(Action::ProfileList),
+        ["profile", "next"] => Ok(Action::ProfileNext),
+        ["profile", "set", name] => {
+            Ok(Action::ProfileSet((*name != "auto" && *name != "-").then(|| (*name).to_string())))
+        }
+        ["limits", "set", target, min_str, max_str] => {
+            let min = min_str.trim_end_matches('%').parse::<u8>()?;
+            let max = max_str.trim_end_matches('%').parse::<u8>()?;
+            anyhow::ensure!(min <= 100 && max <= 100 && min <= max, "limits must satisfy 0 <= min <= max <= 100");
+            Ok(Action::SetLimits(parse_target(target), min, max))
+        }
+        ["learn-data", "get", output] => Ok(Action::LearnGet((*output).to_string())),
+        ["learn-data", "delete", output, kind, index] => {
+            Ok(Action::LearnDelete((*output).to_string(), (*kind).to_string(), index.parse()?))
+        }
+        ["learn-data", "clear", output, kind] => {
+            Ok(Action::LearnClear((*output).to_string(), (*kind).to_string()))
+        }
+        ["learn-data", "teach", output] => Ok(Action::LearnTeach((*output).to_string())),
         _ => Err(anyhow!("invalid control request")),
     }
 }
@@ -614,16 +740,20 @@ impl IdleStatus {
 
 impl MonitorStatus {
     fn state(&self) -> &str {
-        match (self.manual_pause, self.idle_pause) {
-            (false, false) => "active",
-            (true, false) => "manual",
-            (false, true) => "idle",
-            (true, true) => "idle+manual",
+        match (self.manual_pause, self.idle_pause, self.rule_pause) {
+            (false, false, false) => "active",
+            (true, false, false) => "manual",
+            (false, true, false) => "idle",
+            (true, true, false) => "idle+manual",
+            (false, false, true) => "rule",
+            (true, false, true) => "rule+manual",
+            (false, true, true) => "idle+rule",
+            (true, true, true) => "idle+rule+manual",
         }
     }
 
     fn paused(&self) -> bool {
-        self.manual_pause
+        self.manual_pause || self.rule_pause
     }
 }
 
@@ -730,25 +860,42 @@ impl Snapshot {
             .map(|(name, monitor)| {
                 let screen = self.screens.get(name);
                 format!(
-                    "{{\"name\":{},\"type\":{},\"capturer\":{},\"luma\":{},\"brightness\":{},\"dim\":{},\"temperature\":{},\"state\":{},\"paused\":{},\"idle\":{}}}",
+                    "{{\"name\":{},\"type\":{},\"capturer\":{},\"luma\":{},\"brightness\":{},\"raw_prediction\":{},\"dim\":{},\"temperature\":{},\"min_percent\":{},\"max_percent\":{},\"reduction_percent\":{},\"state\":{},\"paused\":{},\"idle\":{},\"manual_pause\":{},\"rule_pause\":{},\"pause_remaining_secs\":{}}}",
                     json_string(name),
                     json_string(&monitor.kind),
                     screen.map_or_else(|| "null".to_string(), |screen| json_string(&screen.capturer)),
                     json_option(screen.and_then(|screen| screen.luma)),
                     json_option(monitor.brightness),
+                    json_option(monitor.raw_prediction),
                     json_option(monitor.dim),
                     json_option(monitor.temperature),
+                    monitor.min_percent,
+                    monitor.max_percent,
+                    monitor.reduction_percent,
                     json_string(monitor.state()),
                     monitor.paused(),
-                    monitor.idle_pause
+                    monitor.idle_pause,
+                    monitor.manual_pause,
+                    monitor.rule_pause,
+                    json_option(monitor.pause_remaining_secs),
                 )
             })
             .collect::<Vec<_>>()
             .join(",");
+        let profiles = self
+            .profiles
+            .iter()
+            .map(|p| json_string(p))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "{{\"als\":{{\"type\":{},\"value\":{}}},\"idle\":{{\"power_source\":{},\"state\":{},\"enabled\":{},\"timeout\":{},\"brightness\":{}}},\"outputs\":[{}]}}",
+            "{{\"als\":{{\"type\":{},\"value\":{}}},\"power_source\":{},\"active_profile\":{},\"active_rule\":{},\"profiles\":[{}],\"idle\":{{\"power_source\":{},\"state\":{},\"enabled\":{},\"timeout\":{},\"brightness\":{}}},\"outputs\":[{}]}}",
             json_string(&self.als.kind),
             json_option(self.als.value),
+            json_string(&self.power_source),
+            self.active_profile.as_deref().map_or_else(|| "null".to_string(), json_string),
+            self.active_rule.as_deref().map_or_else(|| "null".to_string(), json_string),
+            profiles,
             self.idle.source.as_ref().map_or_else(|| "null".to_string(), |source| json_string(source)),
             json_string(self.idle.state()),
             self.idle.enabled,

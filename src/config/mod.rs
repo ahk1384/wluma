@@ -2,11 +2,44 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-mod app;
+pub mod app;
 mod discovery;
-mod file;
-use anyhow::{anyhow, Result};
+pub mod file;
+use anyhow::{anyhow, Context, Result};
 pub use app::*;
+
+pub fn config_path() -> Result<PathBuf> {
+    let dir = xdg::BaseDirectories::with_prefix("wluma").create_config_directory("")?;
+    Ok(dir.join("config.toml"))
+}
+
+pub fn load_file_config() -> Result<file::Config> {
+    let config_path = xdg::BaseDirectories::with_prefix("wluma").find_config_file("config.toml");
+    let file_config = config_path
+        .map(fs::read_to_string)
+        .transpose()?
+        .map(|config| toml::from_str(&config))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(file_config)
+}
+
+pub fn save_file_config(config: &file::Config) -> Result<()> {
+    let path = config_path()?;
+    let serialized = toml::to_string_pretty(config)?;
+    let tmp = path.with_file_name(format!(".config.toml.{}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        fs::write(&tmp, serialized.as_bytes())
+            .with_context(|| format!("Unable to write temporary config {}", tmp.display()))?;
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("Unable to save config {}", path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
 
 pub fn load() -> Result<app::Config> {
     validate(parse()?)
@@ -178,15 +211,36 @@ fn time_level_at(levels: &HashMap<u64, u64>, hour: u64) -> u64 {
 }
 
 fn parse() -> Result<app::Config> {
-    let config_path = xdg::BaseDirectories::with_prefix("wluma").find_config_file("config.toml");
-    let file_config = config_path
-        .map(fs::read_to_string)
-        .transpose()?
-        .map(|config| toml::from_str(&config))
-        .transpose()?
-        .unwrap_or_default();
+    parse_file_config(load_file_config()?)
+}
 
-    parse_file_config(file_config)
+fn validate_percent_bounds(min: Option<u8>, max: Option<u8>, context: &str) -> Result<()> {
+    if let Some(min) = min {
+        anyhow::ensure!(min <= 100, "{context}: min_brightness must be 0..=100");
+    }
+    if let Some(max) = max {
+        anyhow::ensure!(max <= 100, "{context}: max_brightness must be 0..=100");
+    }
+    if let (Some(min), Some(max)) = (min, max) {
+        anyhow::ensure!(
+            min <= max,
+            "{context}: min_brightness ({min}) cannot exceed max_brightness ({max})"
+        );
+    }
+    Ok(())
+}
+
+fn parse_hhmm(value: &str) -> Result<u16> {
+    let (h, m) = value
+        .split_once(':')
+        .ok_or_else(|| anyhow!("Time '{value}' must be in HH:MM format"))?;
+    let hour: u16 = h.parse()?;
+    let minute: u16 = m.parse()?;
+    anyhow::ensure!(
+        hour < 24 && minute < 60,
+        "Time '{value}' must be valid 24-hour HH:MM"
+    );
+    Ok(hour * 60 + minute)
 }
 
 #[cfg(test)]
@@ -194,7 +248,7 @@ fn parse_config_str(file_config: &str) -> Result<app::Config> {
     parse_file_config(toml::from_str(file_config)?)
 }
 
-fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
+pub fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
     let parse_map = |values: HashMap<String, String>| -> Result<HashMap<u64, String>> {
         values
             .into_iter()
@@ -213,10 +267,17 @@ fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
         .backlight
         .into_iter()
         .map(|o| {
+            validate_percent_bounds(
+                o.min_brightness,
+                o.max_brightness,
+                &format!("output '{}'", o.name),
+            )?;
             Ok(app::Output::Backlight(app::BacklightOutput {
                 name: o.name,
                 path: o.path.unwrap_or_default(),
                 min_brightness: 1,
+                min_brightness_percent: o.min_brightness,
+                max_brightness_percent: o.max_brightness,
                 kind: app::BacklightKind::Display,
                 capturer: match_capturer(o.capturer.unwrap_or_default()),
                 vulkan_device: o.vulkan_device.into(),
@@ -233,6 +294,11 @@ fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
             .ddcutil
             .into_iter()
             .map(|o| {
+                validate_percent_bounds(
+                    o.min_brightness,
+                    o.max_brightness,
+                    &format!("output '{}'", o.name),
+                )?;
                 let identifier_overridden = o.identifier.is_some();
                 let identifier = o.identifier.unwrap_or_else(|| o.name.clone());
                 Ok(app::Output::DdcUtil(app::DdcUtilOutput {
@@ -240,6 +306,8 @@ fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
                     identifier,
                     identifier_overridden,
                     min_brightness: 1,
+                    min_brightness_percent: o.min_brightness,
+                    max_brightness_percent: o.max_brightness,
                     capturer: match_capturer(o.capturer.unwrap_or_default()),
                     vulkan_device: o.vulkan_device.into(),
                     predictor: match_predictor(o.predictor.unwrap_or_default())?,
@@ -254,6 +322,8 @@ fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
             name: k.name,
             path: k.path,
             min_brightness: 0,
+            min_brightness_percent: None,
+            max_brightness_percent: None,
             kind: app::BacklightKind::Keyboard,
             capturer: Capturer::None,
             vulkan_device: app::VulkanDevice::Auto,
@@ -378,8 +448,152 @@ fn parse_file_config(file_config: file::Config) -> Result<app::Config> {
     }
     let idle = (ac.enabled || battery.enabled).then_some(app::Idle { ac, battery });
 
+    let limits_cfg = file_config.limits.unwrap_or_default();
+    validate_percent_bounds(
+        limits_cfg.min_brightness,
+        limits_cfg.max_brightness,
+        "limits",
+    )?;
+    let limits = app::Limits {
+        min_brightness: limits_cfg.min_brightness.unwrap_or(1),
+        max_brightness: limits_cfg.max_brightness.unwrap_or(100),
+    };
+
+    let parse_power_profile = |p: file::PowerProfile, name: &str| -> Result<app::PowerProfile> {
+        validate_percent_bounds(p.min_brightness, p.max_brightness, name)?;
+        let reduction = p.reduction.unwrap_or(0);
+        anyhow::ensure!(reduction <= 95, "{name}: reduction must be 0..=95");
+        let offset = p.offset.unwrap_or(0);
+        anyhow::ensure!((-50..=50).contains(&offset), "{name}: offset must be -50..=50");
+        Ok(app::PowerProfile {
+            min_brightness: p.min_brightness,
+            max_brightness: p.max_brightness,
+            reduction,
+            offset,
+        })
+    };
+    let power_cfg = file_config.power.unwrap_or_default();
+    let power = app::Power {
+        ac: parse_power_profile(power_cfg.ac, "power.ac")?,
+        battery: parse_power_profile(power_cfg.battery, "power.battery")?,
+    };
+
+    let trans_cfg = file_config.transition.unwrap_or_default();
+    if let Some(ms) = trans_cfg.duration_ms {
+        anyhow::ensure!(
+            (50..=10000).contains(&ms),
+            "transition.duration_ms must be between 50 and 10000"
+        );
+    }
+    let hysteresis_percent = trans_cfg.hysteresis_percent.unwrap_or(0);
+    anyhow::ensure!(
+        hysteresis_percent <= 25,
+        "transition.hysteresis_percent must be 0..=25"
+    );
+    let manual_grace_secs = trans_cfg.manual_grace_secs.unwrap_or(0);
+    anyhow::ensure!(
+        manual_grace_secs <= 3600,
+        "transition.manual_grace_secs must be <= 3600"
+    );
+    let transition = app::Transition {
+        duration_ms: trans_cfg.duration_ms,
+        hysteresis_percent,
+        manual_grace_secs,
+    };
+
+    let gs_cfg = file_config.gamma_schedule.unwrap_or_default();
+    anyhow::ensure!(
+        (1000..=25000).contains(&gs_cfg.day_temperature)
+            && (1000..=25000).contains(&gs_cfg.night_temperature),
+        "gamma_schedule temperatures must be between 1000K and 25000K"
+    );
+    let gamma_schedule = app::GammaSchedule {
+        enabled: gs_cfg.enabled,
+        day_temperature: gs_cfg.day_temperature,
+        night_temperature: gs_cfg.night_temperature,
+        night_start_minutes: parse_hhmm(&gs_cfg.night_start)?,
+        night_end_minutes: parse_hhmm(&gs_cfg.night_end)?,
+    };
+
+    let mut profiles = Vec::with_capacity(file_config.profiles.len());
+    let mut profile_names = HashSet::new();
+    for p in file_config.profiles {
+        anyhow::ensure!(!p.name.trim().is_empty(), "Profile name cannot be empty");
+        anyhow::ensure!(
+            profile_names.insert(p.name.clone()),
+            "Duplicate profile name '{}'",
+            p.name
+        );
+        validate_percent_bounds(
+            p.min_brightness,
+            p.max_brightness,
+            &format!("profile '{}'", p.name),
+        )?;
+        anyhow::ensure!(
+            p.brightness_reduction <= 95,
+            "profile '{}': brightness_reduction must be 0..=95",
+            p.name
+        );
+        if let Some(dim) = p.dim {
+            anyhow::ensure!(dim <= 100, "profile '{}': dim must be 0..=100", p.name);
+        }
+        if let Some(temp) = p.temperature {
+            anyhow::ensure!(
+                (1000..=25000).contains(&temp),
+                "profile '{}': temperature must be 1000..=25000",
+                p.name
+            );
+        }
+        profiles.push(app::CustomProfile {
+            name: p.name,
+            brightness_reduction: p.brightness_reduction,
+            min_brightness: p.min_brightness,
+            max_brightness: p.max_brightness,
+            dim: p.dim,
+            temperature: p.temperature,
+            pause_auto: p.pause_auto,
+        });
+    }
+
+    let active_profile = file_config.active_profile.filter(|name| {
+        profile_names.contains(name)
+    });
+
+    let mut rules = Vec::with_capacity(file_config.rules.len());
+    for r in file_config.rules {
+        let matcher = match r.match_type.as_str() {
+            "fullscreen" => app::RuleMatch::Fullscreen,
+            "app" => app::RuleMatch::App(r.app_pattern.unwrap_or_default()),
+            other => return Err(anyhow!("Unknown rule match_type '{other}'")),
+        };
+        let action = if r.action == "pause" {
+            app::RuleAction::Pause
+        } else if let Some(profile) = r.action.strip_prefix("profile:") {
+            app::RuleAction::Profile(profile.to_string())
+        } else {
+            return Err(anyhow!("Unknown rule action '{}'", r.action));
+        };
+        rules.push(app::Rule {
+            name: r.name,
+            enabled: r.enabled,
+            matcher,
+            action,
+        });
+    }
+
     validate_manual_points(&als, &output)?;
-    Ok(app::Config { als, idle, output })
+    Ok(app::Config {
+        als,
+        idle,
+        limits,
+        power,
+        transition,
+        gamma_schedule,
+        active_profile,
+        profiles,
+        rules,
+        output,
+    })
 }
 
 fn validate(config: app::Config) -> Result<app::Config> {
@@ -1029,5 +1243,74 @@ capturer = "none"
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_extended_limits_power_profiles_and_rules() {
+        let toml_str = r#"
+active_profile = "Reading"
+
+[limits]
+min_brightness = 10
+max_brightness = 90
+
+[power.ac]
+reduction = 0
+
+[power.battery]
+max_brightness = 75
+reduction = 25
+
+[transition]
+duration_ms = 600
+hysteresis_percent = 3
+manual_grace_secs = 20
+
+[gamma_schedule]
+enabled = true
+day_temperature = 6500
+night_temperature = 3800
+night_start = "21:00"
+night_end = "07:00"
+
+[[profiles]]
+name = "Reading"
+brightness_reduction = 15
+min_brightness = 15
+max_brightness = 65
+temperature = 4200
+pause_auto = false
+
+[[rules]]
+name = "Media"
+enabled = true
+match_type = "app"
+app_pattern = "mpv|vlc"
+action = "pause"
+
+[[output.backlight]]
+name = "eDP-1"
+min_brightness = 12
+max_brightness = 88
+"#;
+        let file_cfg: file::Config = toml::from_str(toml_str).unwrap();
+        let reserialized = toml::to_string_pretty(&file_cfg).unwrap();
+        let config = parse_config_str(&reserialized).unwrap();
+
+        assert_eq!(config.limits.min_brightness, 10);
+        assert_eq!(config.limits.max_brightness, 90);
+        assert_eq!(config.power.battery.reduction, 25);
+        assert_eq!(config.power.battery.max_brightness, Some(75));
+        assert_eq!(config.transition.duration_ms, Some(600));
+        assert_eq!(config.transition.hysteresis_percent, 3);
+        assert_eq!(config.transition.manual_grace_secs, 20);
+        assert!(config.gamma_schedule.enabled);
+        assert_eq!(config.gamma_schedule.night_start_minutes, 21 * 60);
+        assert_eq!(config.active_profile.as_deref(), Some("Reading"));
+        assert_eq!(config.profiles.len(), 1);
+        assert_eq!(config.rules.len(), 1);
+
+        assert!(parse_config_str("[limits]\nmin_brightness = 80\nmax_brightness = 20").is_err());
+        assert!(parse_config_str("[gamma_schedule]\nnight_start = \"25:00\"").is_err());
     }
 }

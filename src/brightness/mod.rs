@@ -6,7 +6,7 @@ pub(crate) mod test_support;
 
 use anyhow::Result;
 pub use backlight::Backlight;
-pub use controller::{Command, CommandAction, Controller, PauseState};
+pub use controller::{Command, CommandAction, Controller, PauseState, Policy};
 pub use ddcutil::DdcUtil;
 
 #[derive(Clone)]

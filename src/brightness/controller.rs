@@ -11,6 +11,33 @@ use std::time::{Duration, Instant};
 
 const TRANSITION_INTERVAL: Duration = Duration::from_millis(16);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub min_percent: u8,
+    pub max_percent: u8,
+    pub reduction_percent: u8,
+    pub offset_percent: i8,
+    pub transition_duration_ms: Option<u64>,
+    pub hysteresis_percent: u8,
+    pub manual_grace: Duration,
+    pub rule_pause: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            min_percent: 0,
+            max_percent: 100,
+            reduction_percent: 0,
+            offset_percent: 0,
+            transition_duration_ms: None,
+            hysteresis_percent: 0,
+            manual_grace: Duration::ZERO,
+            rule_pause: false,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PauseState(Arc<Mutex<Option<Option<Instant>>>>);
 
@@ -49,6 +76,8 @@ pub struct Controller {
     idle: Option<u8>,
     paused: Option<Arc<AtomicBool>>,
     resuming: bool,
+    policy: Policy,
+    manual_grace_until: Option<Instant>,
 }
 
 pub struct Command {
@@ -64,6 +93,8 @@ pub enum CommandAction {
     Toggle,
     IdleEnter(u8),
     IdleLeave,
+    SetPolicy(Policy),
+    Teach,
 }
 
 impl Controller {
@@ -86,6 +117,8 @@ impl Controller {
             idle: None,
             paused: None,
             resuming: false,
+            policy: Policy::default(),
+            manual_grace_until: None,
         }
     }
 
@@ -217,11 +250,24 @@ impl Controller {
                 }
 
                 // 2. check if predictor wants to set a new value
+                let in_manual_grace = self
+                    .manual_grace_until
+                    .is_some_and(|until| Instant::now() < until);
+                if !in_manual_grace {
+                    self.manual_grace_until = None;
+                }
                 if let Some(prediction) = predicted_value {
                     self.prediction = Some(prediction);
-                    self.update_target(self.apply_idle_reduction(prediction), Instant::now());
-                } else if let Some(target) = self.target {
-                    self.update_target(target.destination(), Instant::now());
+                    if let Some((status, output)) = &self.status {
+                        status.set_raw_prediction(output, Some(self.brightness.percent(prediction)));
+                    }
+                    if !in_manual_grace {
+                        self.update_target(self.apply_policy_and_idle(prediction), Instant::now());
+                    }
+                } else if !in_manual_grace {
+                    if let Some(target) = self.target {
+                        self.update_target(target.destination(), Instant::now());
+                    }
                 }
 
                 // 3. continue the transition if there is one in progress
@@ -286,6 +332,9 @@ impl Controller {
             status.set_brightness(output, self.brightness.percent(new_brightness));
         }
         if !self.is_paused() {
+            if !self.policy.manual_grace.is_zero() {
+                self.manual_grace_until = Some(Instant::now() + self.policy.manual_grace);
+            }
             if let Err(error) = self.learn(new_brightness).await {
                 log::debug!("Unable to publish brightness adjustment: {error:#}");
                 self.lifetime.invalidate();
@@ -305,8 +354,12 @@ impl Controller {
             );
             return Ok(());
         }
-        self.prediction = Some(value);
-        self.user_tx.send(value).await?;
+        let normalized = self.normalize_for_learning(value);
+        self.prediction = Some(normalized);
+        if let Some((status, output)) = &self.status {
+            status.set_raw_prediction(output, Some(self.brightness.percent(normalized)));
+        }
+        self.user_tx.send(normalized).await?;
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -418,6 +471,41 @@ impl Controller {
                     result = Some(self.apply_idle().await?);
                 }
             }
+            CommandAction::SetPolicy(policy) => {
+                let was_paused = self.is_paused();
+                let was_rule_paused = self.policy.rule_pause;
+                self.policy = policy;
+                self.manual_grace_until = None;
+                if let Some((status, output)) = &self.status {
+                    status.set_output_policy(
+                        output,
+                        policy.min_percent,
+                        policy.max_percent,
+                        policy.reduction_percent,
+                    );
+                    status.set_rule_pause(output, policy.rule_pause);
+                }
+                if was_rule_paused != policy.rule_pause {
+                    self.pause_state_changed(was_paused);
+                    if !self.is_paused() && self.idle.is_some() {
+                        result = Some(self.apply_idle().await?);
+                    }
+                } else if !self.is_paused() {
+                    if let Some(prediction) = self.prediction {
+                        self.update_target(self.apply_policy_and_idle(prediction), Instant::now());
+                    }
+                }
+            }
+            CommandAction::Teach => {
+                let value = self.read_brightness().await?;
+                self.current = Some(value);
+                self.target = None;
+                if let Some((status, output)) = &self.status {
+                    status.set_brightness(output, self.brightness.percent(value));
+                }
+                self.learn(value).await?;
+                result = Some(value);
+            }
         }
         Ok(self
             .brightness
@@ -425,7 +513,7 @@ impl Controller {
     }
 
     fn is_paused(&self) -> bool {
-        self.paused_until.is_some()
+        self.paused_until.is_some() || self.policy.rule_pause
     }
 
     fn set_manual_paused(&mut self, paused_until: Option<Option<Instant>>) {
@@ -438,7 +526,7 @@ impl Controller {
     async fn resume_manual_pause(&mut self) -> anyhow::Result<()> {
         let was_manually_paused = self.paused_until.is_some();
         self.set_manual_paused(None);
-        if was_manually_paused && self.idle.is_some() {
+        if was_manually_paused && !self.is_paused() && self.idle.is_some() {
             self.apply_idle().await?;
         }
         Ok(())
@@ -459,20 +547,73 @@ impl Controller {
         self.target = None;
         if let Some((status, output)) = &self.status {
             status.set_pause(output, self.paused_until.is_some(), self.idle.is_some());
+            status.set_rule_pause(output, self.policy.rule_pause);
+            let remaining = self
+                .paused_until
+                .flatten()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs());
+            status.set_pause_remaining(output, remaining);
         }
     }
 
     fn idle_changed(&mut self) {
         self.target = None;
         if let Some((status, output)) = &self.status {
-            status.set_pause(output, self.is_paused(), self.idle.is_some());
+            status.set_pause(output, self.paused_until.is_some(), self.idle.is_some());
         }
+    }
+
+    fn effective_min_raw(&self) -> u64 {
+        if self.policy.min_percent == 0 {
+            self.brightness.min()
+        } else {
+            self.brightness
+                .value_at_percent(self.policy.min_percent)
+                .max(self.brightness.min())
+        }
+    }
+
+    fn effective_max_raw(&self) -> u64 {
+        let min_raw = self.effective_min_raw();
+        if self.policy.max_percent >= 100 {
+            self.brightness.max().max(min_raw)
+        } else {
+            self.brightness
+                .value_at_percent(self.policy.max_percent)
+                .min(self.brightness.max())
+                .max(min_raw)
+        }
+    }
+
+    fn apply_policy(&self, value: u64) -> u64 {
+        let reduction = self.policy.reduction_percent.min(95) as u64;
+        let scaled = value.saturating_mul(100 - reduction) / 100;
+        let offset_raw = (self.brightness.max() as i128 * self.policy.offset_percent as i128) / 100;
+        let adjusted = (scaled as i128 + offset_raw).clamp(0, self.brightness.max() as i128) as u64;
+        adjusted.clamp(self.effective_min_raw(), self.effective_max_raw())
+    }
+
+    fn normalize_for_learning(&self, observed: u64) -> u64 {
+        let reduction = self.policy.reduction_percent.min(95);
+        if reduction == 0 && self.policy.offset_percent == 0 {
+            return observed;
+        }
+        let offset_raw = (self.brightness.max() as i128 * self.policy.offset_percent as i128) / 100;
+        let unoffset = observed as i128 - offset_raw;
+        let denom = (100 - reduction) as i128;
+        let baseline = (unoffset * 100 + denom / 2) / denom;
+        baseline.clamp(self.brightness.min() as i128, self.brightness.max() as i128) as u64
+    }
+
+    fn apply_policy_and_idle(&self, value: u64) -> u64 {
+        let policy_value = self.apply_policy(value);
+        self.apply_idle_reduction(policy_value)
     }
 
     fn apply_idle_reduction(&self, value: u64) -> u64 {
         self.idle.map_or(value, |percent| {
             (value.saturating_mul(percent as u64) / 100)
-                .clamp(self.brightness.min(), self.brightness.max())
+                .clamp(self.brightness.min(), self.effective_max_raw())
         })
     }
 
@@ -490,7 +631,7 @@ impl Controller {
             }
         };
         let value = self
-            .write_brightness(self.apply_idle_reduction(prediction))
+            .write_brightness(self.apply_policy_and_idle(prediction))
             .await?;
         self.current = Some(value);
         if let Some((status, output)) = &self.status {
@@ -500,18 +641,21 @@ impl Controller {
     }
 
     async fn expire_pause(&mut self) {
-        if self
-            .paused_until
-            .flatten()
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            if let Err(error) = self.resume_manual_pause().await {
-                log::error!("Unable to update idle brightness: {error:#}");
+        if let Some(deadline) = self.paused_until.flatten() {
+            if Instant::now() >= deadline {
+                if let Err(error) = self.resume_manual_pause().await {
+                    log::error!("Unable to update idle brightness: {error:#}");
+                }
+                log::debug!(
+                    "[{}] Timed pause expired; resumed automatic brightness adjustment",
+                    self.output_name()
+                );
+            } else if let Some((status, output)) = &self.status {
+                status.set_pause_remaining(
+                    output,
+                    Some(deadline.saturating_duration_since(Instant::now()).as_secs()),
+                );
             }
-            log::debug!(
-                "[{}] Timed pause expired; resumed automatic brightness adjustment",
-                self.output_name()
-            );
         }
     }
 
@@ -527,9 +671,29 @@ impl Controller {
         }
     }
 
+    fn effective_change_threshold(&self) -> u64 {
+        let hysteresis_raw = if self.policy.hysteresis_percent == 0 {
+            0
+        } else {
+            (self.brightness.max() * self.policy.hysteresis_percent as u64 + 50) / 100
+        };
+        self.brightness.change_threshold().max(hysteresis_raw)
+    }
+
+    fn effective_tau(&self) -> Duration {
+        self.policy
+            .transition_duration_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| self.timing.tau(TRANSITION_INTERVAL))
+    }
+
     fn update_target(&mut self, desired: u64, now: Instant) {
-        let min = self.brightness.min();
-        let max = self.brightness.max();
+        let min = if self.idle.is_some() {
+            self.brightness.min()
+        } else {
+            self.effective_min_raw()
+        };
+        let max = self.effective_max_raw();
         let desired = desired.clamp(min, max);
         let continuing = self
             .target
@@ -545,17 +709,12 @@ impl Controller {
         {
             return;
         }
-        if !continuing && desired.abs_diff(current) < self.brightness.change_threshold() {
+        if !continuing && desired.abs_diff(current) < self.effective_change_threshold() {
             self.target = None;
         } else if let Some(target) = &mut self.target {
             target.retarget(desired, now);
         } else {
-            self.target = Some(Scalar::new(
-                current,
-                desired,
-                self.timing.tau(TRANSITION_INTERVAL),
-                now,
-            ));
+            self.target = Some(Scalar::new(current, desired, self.effective_tau(), now));
         }
     }
 
@@ -564,12 +723,16 @@ impl Controller {
             self.target = None;
             return;
         }
+        let current = self.current.expect("Current value is available");
+        let min = if self.idle.is_some() {
+            self.brightness.min()
+        } else {
+            self.effective_min_raw()
+        };
+        let max = self.effective_max_raw();
         let target = self.target.as_mut().expect("Target is available");
         let desired = target.destination();
-        let current = self.current.expect("Current value is available");
-        let new_value = target
-            .advance(now)
-            .clamp(self.brightness.min(), self.brightness.max());
+        let new_value = target.advance(now).clamp(min, max);
         if new_value != current {
             let started = Instant::now();
             let result = self.brightness.set_after_read(new_value).await;
@@ -589,7 +752,11 @@ impl Controller {
                     self.current = Some(set_value);
                     self.timing
                         .record(read_elapsed.saturating_add(write_elapsed));
-                    target.set_tau(self.timing.tau(TRANSITION_INTERVAL), Instant::now());
+                    let tau = self.effective_tau();
+                    self.target
+                        .as_mut()
+                        .expect("Target is available")
+                        .set_tau(tau, Instant::now());
                 }
                 Err(err) => {
                     self.io_failed = true;
@@ -1467,5 +1634,53 @@ mod tests {
             .await
             .is_err());
         assert!(!controller.is_paused());
+    }
+
+    #[apply(test!)]
+    async fn policy_clamps_limits_applies_reduction_and_normalizes_learning() -> Result<()> {
+        let (mut controller, _, user_rx) = setup(brightness_mock(vec![], vec![]));
+        controller.current = Some(50);
+        controller.prediction = Some(80);
+
+        controller
+            .execute(CommandAction::SetPolicy(Policy {
+                min_percent: 20,
+                max_percent: 70,
+                reduction_percent: 25,
+                offset_percent: 0,
+                transition_duration_ms: None,
+                hysteresis_percent: 0,
+                manual_grace: Duration::ZERO,
+                rule_pause: false,
+            }))
+            .await?;
+
+        // 80 * (100 - 25) / 100 = 60, within [20, 70]
+        assert_eq!(60, controller.target.unwrap().destination());
+
+        // Clamped to max 70
+        assert_eq!(70, controller.apply_policy(100));
+        // Clamped to min 20
+        assert_eq!(20, controller.apply_policy(10));
+
+        // Learning 45 while 25% reduction is active normalizes back to 60 (AC baseline)
+        controller.learn(45).await?;
+        assert_eq!(60, user_rx.try_recv()?);
+
+        // Rule pause pauses controller without setting paused_until
+        controller
+            .execute(CommandAction::SetPolicy(Policy {
+                rule_pause: true,
+                ..Default::default()
+            }))
+            .await?;
+        assert!(controller.is_paused());
+        assert!(controller.paused_until.is_none());
+
+        controller
+            .execute(CommandAction::SetPolicy(Policy::default()))
+            .await?;
+        assert!(!controller.is_paused());
+        Ok(())
     }
 }

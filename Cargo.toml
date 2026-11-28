@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "wluma-ui"]
+
 [package]
 name = "wluma"
 authors = ["Maxim Baz", "Cyril Levis"]
@@ -13,6 +16,7 @@ wayland-protocols-wlr = { version = "~0.3", features = ["client"] }
 wayland-protocols-plasma = { version = "~0.3", features = ["client"] }
 pipewire = { version = "~0.10", features = ["v0_3_33"] }
 serde = { version = "~1.0", features = ["derive"] }
+serde_json = "~1.0"
 yaml_serde = "~0.10"
 toml = "~1.1"
 chrono = "~0.4"

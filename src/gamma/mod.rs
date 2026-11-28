@@ -136,6 +136,15 @@ struct Values {
     temperature: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GammaPolicy {
+    pub forced_dim: Option<u8>,
+    pub forced_temperature: Option<u32>,
+    pub scheduled_temperature: Option<u32>,
+    pub rule_pause: bool,
+    pub transition_duration_ms: Option<u64>,
+}
+
 pub struct Controller {
     backend: Option<Backend>,
     last_attempt: Option<Instant>,
@@ -154,6 +163,7 @@ pub struct Controller {
     available: Arc<AtomicBool>,
     status: crate::control::Hub,
     output: String,
+    policy: GammaPolicy,
 }
 
 pub struct Command {
@@ -164,6 +174,7 @@ pub struct Command {
 pub enum CommandAction {
     Get(crate::control::Property),
     Set(crate::control::Property, crate::control::ValueAdjustment),
+    SetPolicy(GammaPolicy),
     Restore,
 }
 
@@ -201,6 +212,7 @@ impl Controller {
             available,
             status,
             output,
+            policy: GammaPolicy::default(),
         }
     }
 
@@ -219,16 +231,29 @@ impl Controller {
         }
         let dim = last(&self.dim_predictions);
         let temperature = last(&self.temperature_predictions);
-        if !self.paused.load(Ordering::Relaxed) && (dim.is_some() || temperature.is_some()) {
-            self.set_target(
-                Values {
-                    dim: dim.unwrap_or(self.target.dim).min(100),
-                    temperature: temperature
-                        .unwrap_or(self.target.temperature)
-                        .clamp(ramp::MIN_TEMPERATURE, ramp::MAX_TEMPERATURE),
-                },
-                Instant::now(),
-            );
+        if !self.paused.load(Ordering::Relaxed) && !self.policy.rule_pause {
+            let desired_dim = self
+                .policy
+                .forced_dim
+                .map(|d| d as u64)
+                .or(dim)
+                .map(|d| d.min(100));
+            let desired_temp = self
+                .policy
+                .forced_temperature
+                .or(self.policy.scheduled_temperature)
+                .map(|t| t as u64)
+                .or(temperature)
+                .map(|t| t.clamp(ramp::MIN_TEMPERATURE, ramp::MAX_TEMPERATURE));
+            if desired_dim.is_some() || desired_temp.is_some() {
+                self.set_target(
+                    Values {
+                        dim: desired_dim.unwrap_or(self.target.dim),
+                        temperature: desired_temp.unwrap_or(self.target.temperature),
+                    },
+                    Instant::now(),
+                );
+            }
         }
         let cycle_started = Instant::now();
         let interval = if self.tracking() {
@@ -345,6 +370,22 @@ impl Controller {
                     }
                 }
                 Ok(value)
+            }
+            CommandAction::SetPolicy(policy) => {
+                self.policy = policy;
+                if !self.paused.load(Ordering::Relaxed) && !self.policy.rule_pause {
+                    let next = Values {
+                        dim: policy.forced_dim.map(|d| d as u64).unwrap_or(self.target.dim).min(100),
+                        temperature: policy
+                            .forced_temperature
+                            .or(policy.scheduled_temperature)
+                            .map(|t| t as u64)
+                            .unwrap_or(self.target.temperature)
+                            .clamp(ramp::MIN_TEMPERATURE, ramp::MAX_TEMPERATURE),
+                    };
+                    self.set_target(next, Instant::now());
+                }
+                Ok(self.target.temperature)
             }
             CommandAction::Restore => {
                 let from = self.current;

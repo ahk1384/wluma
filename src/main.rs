@@ -15,6 +15,7 @@ mod frame;
 mod gamma;
 mod idle;
 mod predictor;
+mod rules;
 mod runtime;
 mod state;
 mod transition;
@@ -102,6 +103,17 @@ async fn main() -> ExitCode {
     if let Some(idle) = idle_config {
         status.set_idle_profile("ac", idle.ac.enabled, idle.ac.timeout, idle.ac.brightness);
     }
+    let policy_config = runtime::PolicyConfig {
+        limits: config.limits,
+        power: config.power,
+        transition: config.transition,
+        gamma_schedule: config.gamma_schedule.clone(),
+        active_profile: config.active_profile.clone(),
+        profiles: config.profiles.clone(),
+    };
+    let shared_rules = std::sync::Arc::new(std::sync::Mutex::new(config.rules.clone()));
+    let (rule_tx, rule_rx) = channel::unbounded();
+    rules::run(shared_rules.clone(), rule_tx);
     let mut webcam_task = None;
     let source = match config.als {
         config::Als::Auto { .. } => als::Als::Auto(Default::default()),
@@ -150,25 +162,15 @@ async fn main() -> ExitCode {
         }
     });
 
-    let (idle_task, idle_rx) = if let Some(idle_config) = idle_config {
-        let (idle_tx, idle_rx) = channel::unbounded();
-        let ac_timeout = idle_config
-            .ac
+    let (idle_tx, idle_rx) = channel::unbounded();
+    let ac_timeout = idle_config
+        .and_then(|c| c.ac.enabled.then(|| std::time::Duration::from_secs(c.ac.timeout)));
+    let battery_timeout = idle_config.and_then(|c| {
+        c.battery
             .enabled
-            .then(|| std::time::Duration::from_secs(idle_config.ac.timeout));
-        let battery_timeout = idle_config
-            .battery
-            .enabled
-            .then(|| std::time::Duration::from_secs(idle_config.battery.timeout));
-        (
-            Some(smol::unblock(move || {
-                idle::run(ac_timeout, battery_timeout, idle_tx)
-            })),
-            Some(idle_rx),
-        )
-    } else {
-        (None, None)
-    };
+            .then(|| std::time::Duration::from_secs(c.battery.timeout))
+    });
+    let idle_task = smol::unblock(move || idle::run(ac_timeout, battery_timeout, idle_tx));
 
     let (control_tx, control_rx) = channel::unbounded();
     let control_status = status.clone();
@@ -187,8 +189,11 @@ async fn main() -> ExitCode {
         registration_tx,
         control_rx,
         status,
-        idle_config.zip(idle_rx),
-    );
+        Some(idle_rx),
+        idle_config,
+    )
+    .with_policy_config(policy_config)
+    .with_rules(shared_rules, rule_rx);
     let mut signals = Signals::new([Signal::Int, Signal::Quit, Signal::Term])
         .expect("Unable to listen for shutdown signals");
     let result = smol::future::race(runtime.run(), async {
